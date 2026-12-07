@@ -1,0 +1,47 @@
+{
+  "decision": "typesafe/jev-latest",
+  "timeoutMs": 300000,
+  "default": {
+    "model": "openrouter/openai/gpt-5-mini",
+    "reasoning": "low"
+  },
+  "models": {
+    "openrouter/anthropic/claude-sonnet-5": [
+      {
+        "reasoning": "high",
+        "usage": [
+          "implementation coding task",
+          "multi-step feature work",
+          "refactoring across files"
+        ]
+      }
+    ],
+    "openrouter/openai/gpt-5-mini": [
+      {
+        "reasoning": "low",
+        "usage": [
+          "quick lookup or factual question",
+          "single-file small edit"
+        ]
+      }
+    ],
+    "openrouter/deepseek/deepseek-v4-flash": [
+      {
+        "reasoning": "minimal",
+        "usage": [
+          "cheap triage or classification",
+          "log scanning and summarization"
+        ]
+      }
+    ],
+    "openrouter/anthropic/claude-opus-5": [
+      {
+        "reasoning": "high",
+        "usage": [
+          "final code review",
+          "audit of a completed change"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "pi-smart-dispatch",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./.pi/skills"
+    ]
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}
