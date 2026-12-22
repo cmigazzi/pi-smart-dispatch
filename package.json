@@ -1,7 +1,25 @@
 {
   "name": "pi-smart-dispatch",
   "version": "0.1.0",
-  "private": true,
+  "description": "Pi extension that delegates tasks to fresh-context child agents, routed to a model by action and difficulty.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "coding-agent",
+    "subagent",
+    "model-routing"
+  ],
+  "author": "cmigazzi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cmigazzi/pi-smart-dispatch.git"
+  },
+  "homepage": "https://github.com/cmigazzi/pi-smart-dispatch#readme",
+  "bugs": {
+    "url": "https://github.com/cmigazzi/pi-smart-dispatch/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -11,10 +29,21 @@
       "./src/index.ts"
     ],
     "skills": [
-      "./.pi/skills"
+      "./skills"
     ]
   },
   "scripts": {
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "prepublishOnly": "npm test"
+  },
+  "files": [
+    "src",
+    "skills",
+    "examples"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   }
 }

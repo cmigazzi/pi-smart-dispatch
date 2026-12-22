@@ -7,4 +7,6 @@ export const Type = {
   Number: (opts = {}) => schema("number", opts),
   Array: (items, opts = {}) => schema("array", { ...opts, items }),
   Optional: (s) => s,
+  Literal: (value, opts = {}) => ({ ...opts, const: value, type: typeof value }),
+  Union: (anyOf, opts = {}) => ({ ...opts, anyOf }),
 };

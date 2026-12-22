@@ -3,23 +3,38 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 
+import type { ResolvedToolFilter } from "./config.ts";
+import type { Timing } from "./timing.ts";
 import { DEFAULT_WORKER_PROMPT, type WorkerPromptSource } from "./worker-prompt.ts";
 
 export const DEFAULT_MAX_BYTES = 50 * 1024;
 export const DEFAULT_MAX_LINES = 2000;
 export const KILL_ESCALATION_MS = 5000;
 export const STDERR_CAP = 8000;
-export const PARTIAL_LINE_CAP = 64 * 1024;
+// Max length of one unterminated stdout JSON line. Must exceed any legitimate
+// message_end (thinking text, signatures, large answers) or the final result
+// is lost; the cap only guards against unbounded memory growth.
+export const PARTIAL_LINE_CAP = 8 * 1024 * 1024;
 export const TRANSCRIPT_MAX_EVENTS = 200;
 export const TRANSCRIPT_MAX_EVENT_BYTES = 8 * 1024;
-export const TRANSCRIPT_MAX_BYTES = 64 * 1024;
+export const TRANSCRIPT_MAX_BYTES = 96 * 1024;
 export const TRANSCRIPT_ARGS_PREVIEW_BYTES = 512;
+// Tool results are shown as a one-line preview; retaining more starves the total budget.
+export const TRANSCRIPT_RESULT_PREVIEW_BYTES = 1024;
+export const TRANSCRIPT_ID_MAX_BYTES = 128;
 export const CHILD_ENV_MARKER = "SMART_DISPATCH_CHILD";
+export const TOOL_FILTER_CONFIG_ENV = "SMART_DISPATCH_TOOL_FILTER_CONFIG";
+
+/** Absolute path of the standalone child tool-filter extension, resolved from this package (never cwd). */
+export function defaultToolFilterExtensionPath(): string {
+  return fileURLToPath(new URL("./tool-filter-extension.ts", import.meta.url));
+}
 export const ACTIVITY_MAX_EVENTS = 50;
 export const ACTIVITY_THROTTLE_MS = 250;
 export const ACTIVITY_HEARTBEAT_MS = 1000;
-export const ACTIVITY_MAX_BYTES = TRANSCRIPT_MAX_BYTES;
+export const ACTIVITY_MAX_BYTES = 64 * 1024;
 
 export interface UsageTotals {
   input: number;
@@ -34,6 +49,8 @@ export interface UsageTotals {
 export interface TranscriptToolCall {
   name: string;
   argsPreview: string;
+  /** Child tool-call id (`toolCall.id`), pairs with `TranscriptEvent.toolCallId` on the result. */
+  id?: string;
 }
 
 export interface TranscriptEventUsage {
@@ -54,6 +71,12 @@ export interface TranscriptEvent {
   isError?: boolean;
   size?: number;
   usage?: TranscriptEventUsage;
+  /** Milliseconds since the dispatch started when the event was recorded. */
+  at?: number;
+  /** On toolResult events: the child's `toolCallId`. */
+  toolCallId?: string;
+  /** On toolResult events: the call's own execution time as measured by the child. */
+  durationMs?: number;
 }
 
 export interface Transcript {
@@ -125,17 +148,20 @@ export interface DispatchResult {
   toolCallCount: number;
   stopReason?: string;
   errorMessage?: string;
-  timedOut: boolean;
   aborted: boolean;
   signal?: NodeJS.Signals;
   workerPromptSource: WorkerPromptSource;
+  /** Count of overlong (> PARTIAL_LINE_CAP) stdout lines discarded unparsed; > 0 means events may be missing. */
+  droppedLines: number;
 }
 
 export interface ChildMessage {
   role: string;
   content?: unknown;
   toolName?: string;
+  toolCallId?: string;
   isError?: boolean;
+  durationMs?: number;
   usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
   stopReason?: string;
   errorMessage?: string;
@@ -180,6 +206,41 @@ export function killChildTree(
   return proc.kill(sig);
 }
 
+// Children are spawned detached (own process group) so they survive the parent
+// dying; track them so a parent exit/crash mid-dispatch does not leak them.
+const liveChildGroups = new Map<FakeChild, GroupKillFn | undefined>();
+let exitHookInstalled = false;
+
+/** Synchronously SIGKILL every still-live child group. Installed as the process "exit" hook. */
+export function killLiveChildGroups(): void {
+  for (const [proc, groupKill] of liveChildGroups) {
+    if (proc.exitCode !== null || proc.signalCode !== null) continue;
+    try {
+      if (groupKill) killChildTree(proc, "SIGKILL", groupKill);
+      else killChildTree(proc, "SIGKILL");
+    } catch {
+      // best effort: the process is exiting
+    }
+  }
+  liveChildGroups.clear();
+}
+
+export function registerLiveChild(proc: FakeChild, groupKill?: GroupKillFn): void {
+  liveChildGroups.set(proc, groupKill);
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.on("exit", killLiveChildGroups);
+  }
+}
+
+export function unregisterLiveChild(proc: FakeChild): void {
+  liveChildGroups.delete(proc);
+}
+
+export function liveChildGroupCount(): number {
+  return liveChildGroups.size;
+}
+
 export function getPiInvocation(args: string[], argv1?: string, execPath?: string, exists?: (p: string) => boolean): { command: string; args: string[] } {
   const currentScript = argv1 ?? process.argv[1];
   const exe = execPath ?? process.execPath;
@@ -195,18 +256,25 @@ export function getPiInvocation(args: string[], argv1?: string, execPath?: strin
 }
 
 export function buildChildArgs(opts: {
-  model: string;
-  thinking: string;
+  /** Pi model id; omitted from argv when unset or empty (child uses the Pi default). */
+  model?: string;
+  /** Pi thinking level; omitted from argv when unset or empty. */
+  thinking?: string;
   tools?: string[];
   prompt: string;
   systemPromptFile?: string;
+  /** Absolute path to the tool-filter child extension; when given, appends `-e <path>` before the prompt. */
+  toolFilterExtension?: string;
 }): string[] {
-  const args = ["--mode", "json", "-p", "--no-session", "--model", opts.model, "--thinking", opts.thinking];
+  const args = ["--mode", "json", "-p", "--no-session"];
+  if (opts.model) args.push("--model", opts.model);
+  if (opts.thinking) args.push("--thinking", opts.thinking);
   if (opts.tools !== undefined) {
     if (opts.tools.length === 0) args.push("--no-tools");
     else args.push("--tools", opts.tools.join(","));
   }
   if (opts.systemPromptFile) args.push("--system-prompt", opts.systemPromptFile);
+  if (opts.toolFilterExtension) args.push("-e", opts.toolFilterExtension);
   args.push(opts.prompt);
   return args;
 }
@@ -226,6 +294,27 @@ export function parseChildLine(line: string): ChildMessage | undefined {
   const role = message.role;
   if (role !== "user" && role !== "assistant" && role !== "toolResult") return undefined;
   return message;
+}
+
+const EVENT_TYPE_RE = /^\s*\{\s*"type"\s*:\s*"([^"\\]{1,64})"/;
+
+/**
+ * Lightweight event-type peek for timing/progress only. Unlike
+ * `parseChildLine` it accepts every event type (e.g. `message_update`) but
+ * returns just the type string. Pi emits `type` first, so the common case is a
+ * prefix match without parsing the (possibly large) line.
+ */
+export function peekChildEventType(line: string): string | undefined {
+  const m = EVENT_TYPE_RE.exec(line);
+  if (m) return m[1];
+  try {
+    const event: unknown = JSON.parse(line);
+    if (typeof event !== "object" || event === null || Array.isArray(event)) return undefined;
+    const type = (event as { type?: unknown }).type;
+    return typeof type === "string" ? type : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function accumulateUsage(messages: readonly ChildMessage[]): UsageTotals {
@@ -313,31 +402,40 @@ function textFromContent(content: unknown): string {
   return parts.join("\n");
 }
 
-function transcriptEventFor(msg: ChildMessage): { event: TranscriptEvent; droppedBytes: number } {
+function cappedId(value: unknown): { id?: string; droppedBytes: number } {
+  if (typeof value !== "string" || !value) return { droppedBytes: 0 };
+  const capped = capTranscriptText(value, TRANSCRIPT_ID_MAX_BYTES);
+  return { id: capped.text, droppedBytes: capped.droppedBytes };
+}
+
+function transcriptEventFor(msg: ChildMessage, at: number): { event: TranscriptEvent; droppedBytes: number } {
   let droppedBytes = 0;
   if (msg.role === "user") {
     const raw = textFromContent(msg.content);
     const capped = capTranscriptText(raw, TRANSCRIPT_MAX_EVENT_BYTES);
     droppedBytes += capped.droppedBytes;
-    return { event: { role: "user", text: capped.text, truncatedChars: capped.truncatedChars, thinkingChars: 0, toolCalls: [] }, droppedBytes };
+    return { event: { role: "user", text: capped.text, truncatedChars: capped.truncatedChars, thinkingChars: 0, toolCalls: [], at }, droppedBytes };
   }
   if (msg.role === "toolResult") {
     const raw = textFromContent(msg.content);
-    const capped = capTranscriptText(raw, TRANSCRIPT_MAX_EVENT_BYTES);
+    const capped = capTranscriptText(raw, TRANSCRIPT_RESULT_PREVIEW_BYTES);
     droppedBytes += capped.droppedBytes;
-    return {
-      event: {
-        role: "toolResult",
-        text: capped.text,
-        truncatedChars: capped.truncatedChars,
-        thinkingChars: 0,
-        toolCalls: [],
-        toolName: typeof msg.toolName === "string" && msg.toolName ? msg.toolName : "unknown",
-        isError: msg.isError === true,
-        size: Buffer.byteLength(raw, "utf8"),
-      },
-      droppedBytes,
+    const callId = cappedId(msg.toolCallId);
+    droppedBytes += callId.droppedBytes;
+    const event: TranscriptEvent = {
+      role: "toolResult",
+      text: capped.text,
+      truncatedChars: capped.truncatedChars,
+      thinkingChars: 0,
+      toolCalls: [],
+      toolName: typeof msg.toolName === "string" && msg.toolName ? msg.toolName : "unknown",
+      isError: msg.isError === true,
+      size: Buffer.byteLength(raw, "utf8"),
+      at,
     };
+    if (callId.id !== undefined) event.toolCallId = callId.id;
+    if (typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) && msg.durationMs >= 0) event.durationMs = Math.floor(msg.durationMs);
+    return { event, droppedBytes };
   }
   const textParts: string[] = [];
   let thinkingChars = 0;
@@ -346,7 +444,7 @@ function transcriptEventFor(msg: ChildMessage): { event: TranscriptEvent; droppe
   if (Array.isArray(msg.content)) {
     for (const part of msg.content) {
       if (!part || typeof part !== "object") continue;
-      const p = part as { type?: unknown; text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown };
+      const p = part as { type?: unknown; text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown; id?: unknown };
       if (p.type === "text" && typeof p.text === "string") textParts.push(p.text);
       else if (p.type === "thinking" && typeof p.thinking === "string") thinkingChars += p.thinking.length;
       else if (p.type === "toolCall") {
@@ -362,13 +460,17 @@ function transcriptEventFor(msg: ChildMessage): { event: TranscriptEvent; droppe
         const cappedName = capTranscriptText(typeof p.name === "string" && p.name ? p.name : "unknown", TRANSCRIPT_ARGS_PREVIEW_BYTES);
         droppedBytes += cappedName.droppedBytes;
         const nameBytes = Buffer.byteLength(cappedName.text, "utf8");
-        const callBytes = Buffer.byteLength(JSON.stringify({ name: cappedName.text, argsPreview: capped.text }), "utf8");
+        const callId = cappedId(p.id);
+        droppedBytes += callId.droppedBytes;
+        const call: TranscriptToolCall = { name: cappedName.text, argsPreview: capped.text };
+        if (callId.id !== undefined) call.id = callId.id;
+        const callBytes = Buffer.byteLength(JSON.stringify(call), "utf8");
         if (toolCalls.length > 0 && toolCallPreviewBytes + callBytes > TRANSCRIPT_MAX_EVENT_BYTES) {
-          droppedBytes += previewBytes + nameBytes;
+          droppedBytes += previewBytes + nameBytes + Buffer.byteLength(callId.id ?? "", "utf8");
           continue;
         }
         toolCallPreviewBytes += callBytes;
-        toolCalls.push({ name: cappedName.text, argsPreview: capped.text });
+        toolCalls.push(call);
       }
     }
   } else if (typeof msg.content === "string") {
@@ -391,9 +493,20 @@ function transcriptEventFor(msg: ChildMessage): { event: TranscriptEvent; droppe
         cacheWrite: msg.usage?.cacheWrite ?? 0,
         cost: msg.usage?.cost?.total ?? 0,
       },
+      at,
     },
     droppedBytes,
   };
+}
+
+/**
+ * Index of the transcript event to evict next: the oldest that is neither the
+ * final answer nor the task brief; the brief only when it is the sole
+ * remaining candidate. -1 when nothing but the final answer is left.
+ */
+export function evictionIndex(events: readonly TranscriptEvent[], final: TranscriptEvent | undefined, brief: TranscriptEvent | undefined): number {
+  const idx = events.findIndex((e) => e !== final && e !== brief);
+  return idx !== -1 ? idx : events.findIndex((e) => e !== final);
 }
 
 function transcriptEventSize(event: TranscriptEvent): number {
@@ -405,15 +518,20 @@ function transcriptEventSize(event: TranscriptEvent): number {
 }
 
 export async function runDispatch(opts: {
-  model: string;
-  thinking: string;
+  model?: string;
+  thinking?: string;
   tools?: string[];
   prompt: string;
   cwd: string;
-  timeoutMs: number;
   signal?: AbortSignal;
   onUpdate?: (text: string) => void;
   onActivity?: (snapshot: ActivitySnapshot) => void;
+  /** Receives every parsed child stdout JSON object, in order. Errors thrown by it are swallowed. */
+  onChildEvent?: (event: unknown) => void;
+  /** Fires once, on the first `message_update` (or first assistant `message_end`) from the child, with the current activity snapshot. */
+  onFirstAssistantEvent?: (snapshot: ActivitySnapshot) => void;
+  /** Opt-in launch timing; marks: dispatch-start, spawn, first-stdout, user-msg, first-update, assistant-end, close. */
+  timing?: Timing;
   activityThrottleMs?: number;
   activityHeartbeatMs?: number;
   now?: () => number;
@@ -423,12 +541,27 @@ export async function runDispatch(opts: {
   env?: Record<string, string | undefined>;
   systemPrompt?: string;
   workerPromptSource?: WorkerPromptSource;
+  /**
+   * Resolved tool-filter config. Opt-in at this layer: when provided and
+   * `enabled`, the tool-filter config JSON is written into the same temp
+   * dir as the worker prompt, `SMART_DISPATCH_TOOL_FILTER_CONFIG` is set
+   * in the spawn env, and the child is loaded with `-e <extension>`.
+   * When absent or `enabled: false`, no `-e` arg, no config file, and no
+   * env var are added — the child passes through byte-identical (and pays
+   * nothing for the filter). The parent extension always passes
+   * `resolveToolFilter(config)`, so the product default (`enabled: true`)
+   * flows through the parent; direct runDispatch callers that pass
+   * nothing get the legacy no-filter behavior.
+   */
+  toolFilter?: ResolvedToolFilter;
+  /** Override for the tool-filter extension path (tests); default is the packaged extension next to this file. */
+  toolFilterExtensionPath?: string;
 }): Promise<DispatchResult> {
   const usage: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0, lastInput: 0 };
   let stderr = "";
   let buffer = "";
   let bufferOverflow = false;
-  let timedOut = false;
+  let droppedLines = 0;
   let aborted = false;
   let lastText = "";
   let lastStopReason: string | undefined;
@@ -439,6 +572,7 @@ export async function runDispatch(opts: {
   let transcriptDroppedBytes = 0;
   let transcriptTotalCapHit = false;
   let finalTranscriptEvent: TranscriptEvent | undefined;
+  let briefTranscriptEvent: TranscriptEvent | undefined;
   let transcriptTotalEvents = 0;
   let toolCallCount = 0;
   const activityEvents: TranscriptEvent[] = [];
@@ -461,6 +595,17 @@ export async function runDispatch(opts: {
       activityHeartbeatTimer = undefined;
     }
   };
+  const currentSnapshot = (now: number) =>
+    buildActivitySnapshot({
+      events: activityEvents,
+      totalEvents: transcriptTotalEvents,
+      droppedEvents: transcriptDroppedEvents,
+      droppedBytes: transcriptDroppedBytes,
+      usage,
+      startedAt,
+      now,
+      lastText: lastText || "(running…)",
+    });
   const emitActivitySnapshot = (force = false) => {
     if (!opts.onActivity || dispatchSettled) return;
     const now = nowFn();
@@ -482,25 +627,14 @@ export async function runDispatch(opts: {
     }
     lastActivityEmitAt = now;
     try {
-      opts.onActivity(
-        buildActivitySnapshot({
-          events: activityEvents,
-          totalEvents: transcriptTotalEvents,
-          droppedEvents: transcriptDroppedEvents,
-          droppedBytes: transcriptDroppedBytes,
-          usage,
-          startedAt,
-          now,
-          lastText: lastText || "(running…)",
-        }),
-      );
+      opts.onActivity(currentSnapshot(now));
     } catch {
       // activity snapshot delivery must never break dispatch
     }
   };
 
   const evictOldestNonFinal = (): boolean => {
-    const idx = transcriptEvents.findIndex((e) => e !== finalTranscriptEvent);
+    const idx = evictionIndex(transcriptEvents, finalTranscriptEvent, briefTranscriptEvent);
     if (idx === -1) return false;
     const [removed] = transcriptEvents.splice(idx, 1);
     const removedSize = transcriptEventSize(removed);
@@ -525,6 +659,7 @@ export async function runDispatch(opts: {
     appendActivity(event);
     transcriptDroppedBytes += droppedBytes;
     if (event.role === "assistant" && event.text) finalTranscriptEvent = event;
+    if (event.role === "user" && briefTranscriptEvent === undefined) briefTranscriptEvent = event;
     const size = transcriptEventSize(event);
     if (transcriptTotalCapHit || transcriptBytes + size > TRANSCRIPT_MAX_BYTES) {
       transcriptTotalCapHit = true;
@@ -548,26 +683,13 @@ export async function runDispatch(opts: {
     if (finalTranscriptEvent && !transcriptEvents.includes(finalTranscriptEvent)) {
       const size = transcriptEventSize(finalTranscriptEvent);
       while ((transcriptEvents.length >= TRANSCRIPT_MAX_EVENTS || transcriptBytes + size > TRANSCRIPT_MAX_BYTES) && evictOldestNonFinal()) {
-        // evict oldest non-final to make room for the final answer
+        // evict oldest non-final (brief last) to make room for the final answer
       }
-      if (transcriptEvents.length < TRANSCRIPT_MAX_EVENTS && transcriptBytes + size <= TRANSCRIPT_MAX_BYTES) {
-        transcriptEvents.push(finalTranscriptEvent);
-        transcriptBytes += size;
-      } else if (transcriptEvents.length > 0) {
-        const idx = transcriptEvents.findIndex((e) => e !== finalTranscriptEvent);
-        if (idx !== -1) {
-          const [removed] = transcriptEvents.splice(idx, 1);
-          const removedSize = transcriptEventSize(removed);
-          transcriptBytes = Math.max(0, transcriptBytes - removedSize);
-          transcriptDroppedEvents++;
-          transcriptDroppedBytes += removedSize;
-          transcriptEvents.push(finalTranscriptEvent);
-          transcriptBytes += size;
-        }
-      } else {
-        transcriptEvents.push(finalTranscriptEvent);
-        transcriptBytes += size;
-      }
+      // A non-retained final answer was counted as dropped on append; un-count it now that it is retained.
+      transcriptDroppedEvents = Math.max(0, transcriptDroppedEvents - 1);
+      transcriptDroppedBytes = Math.max(0, transcriptDroppedBytes - size);
+      transcriptEvents.push(finalTranscriptEvent);
+      transcriptBytes += size;
     }
     return { v: 1, events: [...transcriptEvents], droppedEvents: transcriptDroppedEvents, droppedBytes: transcriptDroppedBytes };
   };
@@ -576,10 +698,41 @@ export async function runDispatch(opts: {
     stderr = (stderr + s).slice(-STDERR_CAP);
   };
 
+  const timing = opts.timing;
+  timing?.mark("dispatch-start");
+  let firstAssistantEventSeen = false;
+  const noteAssistantEvent = () => {
+    if (firstAssistantEventSeen) return;
+    firstAssistantEventSeen = true;
+    timing?.mark("first-update");
+    try {
+      opts.onFirstAssistantEvent?.(currentSnapshot(nowFn()));
+    } catch {
+      // progress delivery must never break dispatch
+    }
+  };
+
+  const emitChildEvent = (line: string) => {
+    if (!line.trim()) return;
+    try {
+      const event: unknown = JSON.parse(line);
+      if (typeof event === "object" && event !== null && !Array.isArray(event)) opts.onChildEvent!(event);
+    } catch {
+      // raw-event delivery must never break dispatch
+    }
+  };
+
   const processLine = (line: string) => {
+    if (opts.onChildEvent) emitChildEvent(line);
+    if (!firstAssistantEventSeen && (timing || opts.onFirstAssistantEvent) && peekChildEventType(line) === "message_update") noteAssistantEvent();
     const msg = parseChildLine(line);
     if (!msg) return;
-    const { event, droppedBytes } = transcriptEventFor(msg);
+    if (msg.role === "user") timing?.mark("user-msg");
+    else if (msg.role === "assistant") {
+      noteAssistantEvent();
+      timing?.mark("assistant-end");
+    }
+    const { event, droppedBytes } = transcriptEventFor(msg, Math.max(0, Math.floor(nowFn() - startedAt)));
     appendTranscript(event, droppedBytes);
     if (msg.role === "assistant") {
       if (Array.isArray(msg.content)) {
@@ -608,13 +761,16 @@ export async function runDispatch(opts: {
     ((command, args, spawnOpts) =>
       spawn(command, args, spawnOpts) as unknown as FakeChild);
   const workerPromptSource: WorkerPromptSource = opts.workerPromptSource ?? "default";
+  const toolFilterActive = opts.toolFilter?.enabled === true;
   let promptDir: string | undefined;
   let promptFile: string | undefined;
+  let toolFilterConfigFile: string | undefined;
   const cleanupPrompt = () => {
     if (!promptDir) return;
     const dir = promptDir;
     promptDir = undefined;
     promptFile = undefined;
+    toolFilterConfigFile = undefined;
     try {
       fs.rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -625,6 +781,10 @@ export async function runDispatch(opts: {
     promptDir = fs.mkdtempSync(path.join(os.tmpdir(), "smart-dispatch-worker-"));
     promptFile = path.join(promptDir, "prompt.md");
     fs.writeFileSync(promptFile, opts.systemPrompt ?? DEFAULT_WORKER_PROMPT, "utf8");
+    if (toolFilterActive) {
+      toolFilterConfigFile = path.join(promptDir, "tool-filter.json");
+      fs.writeFileSync(toolFilterConfigFile, JSON.stringify(opts.toolFilter), "utf8");
+    }
   } catch (e) {
     cleanupPrompt();
     return {
@@ -635,7 +795,6 @@ export async function runDispatch(opts: {
       stderr: `worker prompt write failed: ${e instanceof Error ? e.message : String(e)}`,
       transcript: { v: 1, events: [], droppedEvents: 0, droppedBytes: 0 },
       toolCallCount: 0,
-      timedOut: false,
       aborted: false,
       workerPromptSource,
     };
@@ -643,7 +802,11 @@ export async function runDispatch(opts: {
   let inv: { command: string; args: string[] };
   try {
     inv = (opts.invocation ?? ((a: string[]) => getPiInvocation(a)))(
-      buildChildArgs({ ...opts, systemPromptFile: promptFile }),
+      buildChildArgs({
+        ...opts,
+        systemPromptFile: promptFile,
+        toolFilterExtension: toolFilterActive ? (opts.toolFilterExtensionPath ?? defaultToolFilterExtensionPath()) : undefined,
+      }),
     );
   } catch (e) {
     cleanupPrompt();
@@ -655,9 +818,9 @@ export async function runDispatch(opts: {
       stderr: e instanceof Error ? e.message : String(e),
       transcript: { v: 1, events: [], droppedEvents: 0, droppedBytes: 0 },
       toolCallCount: 0,
-      timedOut: false,
       aborted: false,
       workerPromptSource,
+      droppedLines: 0,
     };
   }
   const groupKill = opts.groupKill;
@@ -669,7 +832,6 @@ export async function runDispatch(opts: {
     let closed = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let forceTimer: ReturnType<typeof setTimeout> | undefined;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
 
@@ -689,15 +851,16 @@ export async function runDispatch(opts: {
       settled = true;
       dispatchSettled = true;
       closed = true;
+      timing?.mark("close");
       clearActivityTimers();
       if (killTimer) clearTimeout(killTimer);
       if (forceTimer) clearTimeout(forceTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
       if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
       if (bufferOverflow) stdoutDecoder.end();
       else buffer += stdoutDecoder.end();
       appendStderr(stderrDecoder.end());
       if (buffer.trim()) processLine(buffer);
+      if (proc) unregisterLiveChild(proc);
       cleanupPrompt();
       resolve({
         text: lastText,
@@ -709,10 +872,10 @@ export async function runDispatch(opts: {
         errorMessage: lastErrorMessage,
         transcript: buildTranscript(),
         toolCallCount,
-        timedOut,
         aborted,
         signal: signal ?? undefined,
         workerPromptSource,
+        droppedLines,
       });
     };
     const onAbort = () => {
@@ -721,12 +884,15 @@ export async function runDispatch(opts: {
     };
 
     try {
+      const childEnv: Record<string, string | undefined> = { ...process.env, ...(opts.env ?? {}), [CHILD_ENV_MARKER]: "1" };
+      if (toolFilterConfigFile) childEnv[TOOL_FILTER_CONFIG_ENV] = toolFilterConfigFile;
+      else delete childEnv[TOOL_FILTER_CONFIG_ENV];
       proc = spawnFn(inv.command, inv.args, {
         cwd: opts.cwd,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
-        env: { ...process.env, ...(opts.env ?? {}), [CHILD_ENV_MARKER]: "1" },
+        env: childEnv,
       });
     } catch (e) {
       appendStderr(e instanceof Error ? e.message : String(e));
@@ -734,7 +900,11 @@ export async function runDispatch(opts: {
       return;
     }
 
+    timing?.mark("spawn");
+    registerLiveChild(proc, groupKill);
+
     proc.stdout.on("data", (d) => {
+      timing?.mark("first-stdout");
       let chunk = stdoutDecoder.write(d);
       if (bufferOverflow) {
         const nl = chunk.indexOf("\n");
@@ -755,6 +925,7 @@ export async function runDispatch(opts: {
         transcriptDroppedBytes += Buffer.byteLength(buffer, "utf8");
         buffer = "";
         bufferOverflow = true;
+        droppedLines++;
       }
     });
     proc.stderr.on("data", (d) => {
@@ -774,10 +945,6 @@ export async function runDispatch(opts: {
       const ht = activityHeartbeatTimer as unknown as { unref?: () => void };
       if (typeof ht.unref === "function") ht.unref();
     }
-    timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      kill();
-    }, opts.timeoutMs);
 
     if (opts.signal) {
       if (opts.signal.aborted) onAbort();

@@ -1,14 +1,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { resolveWorkerPrompt, type WorkerPrompt } from "./worker-prompt.ts";
+import { ACTIONS, DIFFICULTIES, isAction, isDifficulty, type Action, type Difficulty } from "./actions.ts";
+import { DEFAULT_WORKER_PROMPT, resolveWorkerPrompt, type WorkerPrompt } from "./worker-prompt.ts";
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-export interface ModelEntry {
-  reasoning: ThinkingLevel;
-  usage: string[];
+/** One routing cell: `model` is "provider/modelId". */
+export interface ActionCell {
+  model: string;
+  reasoning?: ThinkingLevel;
 }
+
+export type ActionsConfig = Partial<Record<Action, Partial<Record<Difficulty, ActionCell>>>>;
 
 export type ProgressMode = "tail" | "compact" | "off";
 
@@ -33,18 +37,92 @@ export function resolveProgress(config?: SmartDispatchConfig | { progress?: Prog
   return { mode: p?.mode ?? DEFAULT_PROGRESS_MODE, lines: p?.lines ?? DEFAULT_PROGRESS_LINES };
 }
 
+export interface ToolFilterConfig {
+  enabled?: boolean;
+  /** Global JSON whitespace compaction switch (default true; see jsonCompactPerTool for read/bash). */
+  jsonCompact?: boolean;
+  /** Per-tool jsonCompact override; defaults turn it off for read and bash. Unlisted tools follow jsonCompact. */
+  jsonCompactPerTool?: Record<string, boolean>;
+  /** Per-tool on/off for the whole filter (unknown tools default on). */
+  perTool?: Record<string, boolean>;
+  /** @deprecated No-op, accepted only so existing configs still load. */
+  marker?: boolean;
+  /** @deprecated No-op, accepted only so existing configs still load. */
+  ansi?: boolean;
+  /** @deprecated No-op, accepted only so existing configs still load. */
+  crlf?: boolean;
+  /** @deprecated No-op, accepted only so existing configs still load. */
+  blankLines?: boolean;
+  /** @deprecated No-op, accepted only so existing configs still load. */
+  adjacentDedup?: boolean;
+}
+
+export interface ResolvedToolFilter {
+  enabled: boolean;
+  jsonCompact: boolean;
+  jsonCompactPerTool: Record<string, boolean>;
+  perTool: Record<string, boolean>;
+}
+
+export const DEFAULT_TOOL_FILTER: ResolvedToolFilter = {
+  enabled: true,
+  jsonCompact: true,
+  // read/bash output is often file content; compaction would desync the worker's view from disk.
+  jsonCompactPerTool: { read: false, bash: false },
+  perTool: { read: true, bash: true, grep: true, ls: true, find: true, edit: false, write: false },
+};
+
+const TOOL_FILTER_FLAGS = ["enabled", "jsonCompact"] as const;
+// Accepted by validation but ignored: they never had any effect.
+const TOOL_FILTER_DEPRECATED_FLAGS = ["marker", "ansi", "crlf", "blankLines", "adjacentDedup"] as const;
+const TOOL_FILTER_MAPS = ["perTool", "jsonCompactPerTool"] as const;
+
+export function resolveToolFilter(config?: SmartDispatchConfig | { toolFilter?: ToolFilterConfig } | null): ResolvedToolFilter {
+  const t = config?.toolFilter;
+  const resolved: ResolvedToolFilter = {
+    ...DEFAULT_TOOL_FILTER,
+    jsonCompactPerTool: { ...DEFAULT_TOOL_FILTER.jsonCompactPerTool },
+    perTool: { ...DEFAULT_TOOL_FILTER.perTool },
+  };
+  if (!t) return resolved;
+  for (const field of TOOL_FILTER_FLAGS) {
+    if (typeof t[field] === "boolean") resolved[field] = t[field] as boolean;
+  }
+  for (const field of TOOL_FILTER_MAPS) {
+    const map = t[field];
+    if (!map) continue;
+    for (const [k, v] of Object.entries(map)) {
+      if (typeof v === "boolean") Object.defineProperty(resolved[field], k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return resolved;
+}
+
 export interface SmartDispatchConfig {
-  decision: string;
-  models: Record<string, ModelEntry[]>;
-  default?: { model: string; reasoning: ThinkingLevel };
-  timeoutMs?: number;
+  /** Per action/difficulty model routing; absent means every child runs on the Pi default model. */
+  actions?: ActionsConfig;
   tools?: string[];
   childSystemPrompt?: string;
   progress?: ProgressConfig;
+  toolFilter?: ToolFilterConfig;
+  /** Inject the usage guidance section into the system prompt (default true). */
+  promptGuidance?: boolean;
 }
 
+/** Shown once when no config file exists; the tool then runs children on the Pi default model. */
+export const UNCONFIGURED_WARNING = "no smart-dispatch.json found; action routing off, children run on the Pi default model";
+
 export type LoadConfigResult =
-  | { status: "ok"; config: SmartDispatchConfig; source: string; warnings: string[]; workerPrompt: WorkerPrompt }
+  | {
+      status: "ok";
+      config: SmartDispatchConfig;
+      /** Config origin, or "built-in" when no config exists. */
+      source: string;
+      /** True only for the built-in fallback: empty config, no action routing. */
+      unconfigured?: boolean;
+      warnings: string[];
+      workerPrompt: WorkerPrompt;
+    }
   | { status: "error"; message: string; warnings: string[] };
 
 export interface LoadConfigOptions {
@@ -59,12 +137,18 @@ export interface LoadConfigOptions {
   readFile?: (p: string) => string;
 }
 
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const TOP_FIELDS = ["decision", "models", "default", "timeoutMs", "tools", "childSystemPrompt", "progress"];
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const TOP_FIELDS = ["actions", "tools", "childSystemPrompt", "progress", "toolFilter", "promptGuidance"];
 const PROGRESS_FIELDS = ["mode", "lines"];
-const ENTRY_FIELDS = ["reasoning", "usage"];
+const TOOL_FILTER_FIELDS = ["enabled", "jsonCompact", "perTool", "jsonCompactPerTool", "marker", "ansi", "crlf", "blankLines", "adjacentDedup"];
+const CELL_FIELDS = ["model", "reasoning"];
 const REMOVED_TOP_FIELDS = ["contextMode", "inheritTurns", "classifierContext"];
-const REMOVED_ENTRY_FIELDS = ["context"];
+const REMOVED_FIELD_MESSAGES: Record<string, string> = {
+  models: 'removed — assign models per action: "actions": { "<action>": { "<easy|medium|hard>": { "model", "reasoning" } } } (see README "Config reference")',
+  decision: "removed — the classifier no longer exists; the orchestrator chooses action and difficulty",
+  default: "removed — a missing action/difficulty now runs on the Pi default model",
+  timeoutMs: "removed — children now run until they finish; abort the dispatch to stop one",
+};
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -86,62 +170,44 @@ export function validateConfig(raw: unknown): { config?: SmartDispatchConfig; er
     if (REMOVED_TOP_FIELDS.includes(k)) {
       return { error: fail(`$.${k}`, `unknown field (strict): "${k}" was removed — every dispatch now runs in a fresh context and there is no context inheritance`) };
     }
+    if (Object.hasOwn(REMOVED_FIELD_MESSAGES, k)) return { error: fail(`$.${k}`, REMOVED_FIELD_MESSAGES[k]) };
     if (!TOP_FIELDS.includes(k)) return { error: fail(`$.${k}`, "unknown field (strict)") };
   }
-  if (!isProviderModelRef(raw.decision)) {
-    return { error: fail("$.decision", 'required, must be a "provider/modelId" string') };
-  }
-  if (!isRecord(raw.models) || Object.keys(raw.models).length === 0) {
-    return { error: fail("$.models", "required, must be a non-empty object") };
-  }
-  const models: Record<string, ModelEntry[]> = {};
-  for (const [modelRef, entriesRaw] of Object.entries(raw.models)) {
-    if (modelRef.trim() === "" || modelRef.startsWith("/") || modelRef.endsWith("/")) {
-      return { error: fail(`$.models[${JSON.stringify(modelRef)}]`, 'must be a "provider/modelId" ref or a bare model id') };
+  const config: SmartDispatchConfig = {};
+  if (raw.actions !== undefined) {
+    if (!isRecord(raw.actions) || Object.keys(raw.actions).length === 0) {
+      return { error: fail("$.actions", "must be a non-empty object") };
     }
-    if (!Array.isArray(entriesRaw) || entriesRaw.length === 0) {
-      return { error: fail(`$.models[${JSON.stringify(modelRef)}]`, "must be a non-empty array") };
-    }
-    const entries: ModelEntry[] = [];
-    for (let i = 0; i < entriesRaw.length; i++) {
-      const jp = `$.models[${JSON.stringify(modelRef)}][${i}]`;
-      const e = entriesRaw[i];
-      if (!isRecord(e)) return { error: fail(jp, "expected object") };
-      for (const k of Object.keys(e)) {
-        if (REMOVED_ENTRY_FIELDS.includes(k)) {
-          return { error: fail(`${jp}.${k}`, `unknown field (strict): "${k}" was removed — every dispatch now runs in a fresh context and there is no per-entry context field`) };
+    const actions: ActionsConfig = {};
+    for (const [action, difficultiesRaw] of Object.entries(raw.actions)) {
+      const ap = `$.actions.${action}`;
+      if (action === "__proto__") return { error: fail(ap, 'reserved key: "__proto__" cannot be used as an action') };
+      if (!isAction(action)) return { error: fail(ap, `unknown action ${JSON.stringify(action)} (valid: ${ACTIONS.join("|")})`) };
+      if (!isRecord(difficultiesRaw) || Object.keys(difficultiesRaw).length === 0) {
+        return { error: fail(ap, "must be a non-empty object") };
+      }
+      const cells: Partial<Record<Difficulty, ActionCell>> = {};
+      for (const [difficulty, cellRaw] of Object.entries(difficultiesRaw)) {
+        const cp = `${ap}.${difficulty}`;
+        if (difficulty === "__proto__") return { error: fail(cp, 'reserved key: "__proto__" cannot be used as a difficulty') };
+        if (!isDifficulty(difficulty)) return { error: fail(cp, `unknown difficulty ${JSON.stringify(difficulty)} (valid: ${DIFFICULTIES.join("|")})`) };
+        if (!isRecord(cellRaw)) return { error: fail(cp, "expected object") };
+        for (const k of Object.keys(cellRaw)) {
+          if (!CELL_FIELDS.includes(k)) return { error: fail(`${cp}.${k}`, "unknown field (strict)") };
         }
-        if (!ENTRY_FIELDS.includes(k)) return { error: fail(`${jp}.${k}`, "unknown field (strict)") };
+        if (!isProviderModelRef(cellRaw.model)) return { error: fail(`${cp}.model`, 'required "provider/modelId" string') };
+        const cell: ActionCell = { model: cellRaw.model };
+        if (cellRaw.reasoning !== undefined) {
+          if (typeof cellRaw.reasoning !== "string" || !THINKING_LEVELS.includes(cellRaw.reasoning)) {
+            return { error: fail(`${cp}.reasoning`, `must be one of ${THINKING_LEVELS.join("|")}`) };
+          }
+          cell.reasoning = cellRaw.reasoning as ThinkingLevel;
+        }
+        cells[difficulty] = cell;
       }
-      if (typeof e.reasoning !== "string" || !THINKING_LEVELS.includes(e.reasoning)) {
-        return { error: fail(`${jp}.reasoning`, `required, one of ${THINKING_LEVELS.join("|")}`) };
-      }
-      if (!Array.isArray(e.usage) || e.usage.length === 0 || e.usage.some((u) => typeof u !== "string" || u.trim() === "")) {
-        return { error: fail(`${jp}.usage`, "required, non-empty array of non-empty strings") };
-      }
-      entries.push({ reasoning: e.reasoning as ThinkingLevel, usage: e.usage as string[] });
+      actions[action] = cells;
     }
-    models[modelRef] = entries;
-  }
-  const config: SmartDispatchConfig = { decision: raw.decision, models };
-  if (raw.default !== undefined) {
-    if (!isRecord(raw.default)) return { error: fail("$.default", "expected object") };
-    for (const k of Object.keys(raw.default)) {
-      if (!["model", "reasoning"].includes(k)) return { error: fail(`$.default.${k}`, "unknown field (strict)") };
-    }
-    if (!isProviderModelRef(raw.default.model)) {
-      return { error: fail("$.default.model", 'required "provider/modelId" string') };
-    }
-    if (typeof raw.default.reasoning !== "string" || !THINKING_LEVELS.includes(raw.default.reasoning)) {
-      return { error: fail("$.default.reasoning", `required, one of ${THINKING_LEVELS.join("|")}`) };
-    }
-    config.default = { model: raw.default.model, reasoning: raw.default.reasoning as ThinkingLevel };
-  }
-  if (raw.timeoutMs !== undefined) {
-    if (typeof raw.timeoutMs !== "number" || !Number.isInteger(raw.timeoutMs) || raw.timeoutMs <= 0) {
-      return { error: fail("$.timeoutMs", "must be a positive integer") };
-    }
-    config.timeoutMs = raw.timeoutMs;
+    config.actions = actions;
   }
   if (raw.tools !== undefined) {
     if (!Array.isArray(raw.tools) || raw.tools.some((t) => typeof t !== "string" || t === "")) {
@@ -154,6 +220,10 @@ export function validateConfig(raw: unknown): { config?: SmartDispatchConfig; er
       return { error: fail("$.childSystemPrompt", "must be a non-empty string (inline prompt text or a path to a .md/.txt prompt file)") };
     }
     config.childSystemPrompt = raw.childSystemPrompt;
+  }
+  if (raw.promptGuidance !== undefined) {
+    if (typeof raw.promptGuidance !== "boolean") return { error: fail("$.promptGuidance", "must be a boolean") };
+    config.promptGuidance = raw.promptGuidance;
   }
   if (raw.progress !== undefined) {
     if (!isRecord(raw.progress)) return { error: fail("$.progress", "expected object") };
@@ -175,13 +245,39 @@ export function validateConfig(raw: unknown): { config?: SmartDispatchConfig; er
     }
     config.progress = progress;
   }
+  if (raw.toolFilter !== undefined) {
+    if (!isRecord(raw.toolFilter)) return { error: fail("$.toolFilter", "expected object") };
+    for (const k of Object.keys(raw.toolFilter)) {
+      if (!TOOL_FILTER_FIELDS.includes(k)) return { error: fail(`$.toolFilter.${k}`, "unknown field (strict)") };
+    }
+    const toolFilter: ToolFilterConfig = {};
+    for (const field of [...TOOL_FILTER_FLAGS, ...TOOL_FILTER_DEPRECATED_FLAGS]) {
+      if (raw.toolFilter[field] !== undefined) {
+        if (typeof raw.toolFilter[field] !== "boolean") return { error: fail(`$.toolFilter.${field}`, "must be a boolean") };
+        toolFilter[field] = raw.toolFilter[field] as boolean;
+      }
+    }
+    for (const field of TOOL_FILTER_MAPS) {
+      const rawMap = raw.toolFilter[field];
+      if (rawMap === undefined) continue;
+      if (!isRecord(rawMap)) return { error: fail(`$.toolFilter.${field}`, "expected object mapping tool names to booleans") };
+      const map: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(rawMap)) {
+        if (k === "") return { error: fail(`$.toolFilter.${field}`, "tool name keys must be non-empty") };
+        if (typeof v !== "boolean") return { error: fail(`$.toolFilter.${field}.${k}`, "must be a boolean") };
+        Object.defineProperty(map, k, { value: v, enumerable: true, writable: true, configurable: true });
+      }
+      toolFilter[field] = map;
+    }
+    config.toolFilter = toolFilter;
+  }
   return { config };
 }
 
 function loadFromObject(
   raw: unknown,
   source: string,
-  resolveOpts: { configDir?: string; cwd?: string; fileExists?: (p: string) => boolean; readFile?: (p: string) => string } = {},
+  resolveOpts: { configDir?: string; cwd?: string; projectScoped?: boolean; fileExists?: (p: string) => boolean; readFile?: (p: string) => string } = {},
 ): LoadConfigResult {
   const { config, error } = validateConfig(raw);
   if (error || !config) return { status: "error", message: `Invalid smart-dispatch config (${source}): ${error}`, warnings: [] };
@@ -196,6 +292,7 @@ function loadFromFile(
   exists: (p: string) => boolean,
   read: (p: string) => string,
   cwd?: string,
+  projectScoped = false,
 ): LoadConfigResult {
   let text: string;
   try {
@@ -209,7 +306,7 @@ function loadFromFile(
   } catch (e) {
     return { status: "error", message: `Smart-dispatch config is not valid JSON (${source}): ${e instanceof Error ? e.message : String(e)}`, warnings: [] };
   }
-  return loadFromObject(parsed, source, { configDir: path.dirname(file), cwd, fileExists: exists, readFile: read });
+  return loadFromObject(parsed, source, { configDir: path.dirname(file), cwd, projectScoped, fileExists: exists, readFile: read });
 }
 
 export function loadConfig(opts: LoadConfigOptions): LoadConfigResult {
@@ -233,19 +330,23 @@ export function loadConfig(opts: LoadConfigOptions): LoadConfigResult {
   if (opts.cwd) {
     const f = path.join(opts.cwd, opts.configDirName ?? ".pi", "smart-dispatch.json");
     if (exists(f)) {
-      if (opts.projectTrusted) return loadFromFile(f, f, exists, read, opts.cwd);
+      if (opts.projectTrusted) return loadFromFile(f, f, exists, read, opts.cwd, true);
       warnings.push(`Ignored untrusted project config ${f} (project not trusted)`);
     }
   }
 
   if (opts.settingsValue !== undefined) {
-    const r = loadFromObject(opts.settingsValue, 'settings "smart-dispatch" key', { cwd: opts.cwd, fileExists: exists, readFile: read });
+    const r = loadFromObject(opts.settingsValue, 'settings "smart-dispatch" key', { fileExists: exists, readFile: read });
     return { ...r, warnings: [...warnings, ...r.warnings] };
   }
 
+  // No config anywhere: no action routing (children run on the Pi default model) with the default worker prompt.
   return {
-    status: "error",
-    message: "No smart-dispatch config found. Pass --smart-dispatch-config <path> (or SMART_DISPATCH_CONFIG), or place smart-dispatch.json in the agent dir (or a trusted project .pi/ dir).",
-    warnings,
+    status: "ok",
+    config: {},
+    source: "built-in",
+    unconfigured: true,
+    warnings: [...warnings, UNCONFIGURED_WARNING],
+    workerPrompt: { text: DEFAULT_WORKER_PROMPT, source: "default" },
   };
 }

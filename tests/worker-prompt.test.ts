@@ -22,6 +22,14 @@ describe("default worker prompt", () => {
     assert.match(DEFAULT_WORKER_PROMPT, /smart_dispatch \(unavailable in this session\)/);
     assert.match(DEFAULT_WORKER_PROMPT, /Return only the work product \/ answer/);
   });
+
+  it("constrains the final answer to be complete but compact", () => {
+    assert.match(DEFAULT_WORKER_PROMPT, /complete but compact: stay under 2000 lines and well under 50 KiB/);
+    assert.match(DEFAULT_WORKER_PROMPT, /only essential content/);
+    assert.match(DEFAULT_WORKER_PROMPT, /no slop, repetition, boilerplate, or verbose logs\/diffs/);
+    assert.match(DEFAULT_WORKER_PROMPT, /critical facts \(verdict, files changed, paths\/line numbers, test results, errors\) early and completely/);
+    assert.match(DEFAULT_WORKER_PROMPT, /give the essential summary and say where details live or how to re-run them instead of pasting everything/);
+  });
 });
 
 describe("resolveWorkerPrompt", () => {
@@ -56,11 +64,12 @@ describe("resolveWorkerPrompt", () => {
     assert.equal(r.workerPrompt?.text, "file prompt text");
   });
 
-  it("falls back to cwd when the config directory has no such file", () => {
+  it("falls back to cwd for a project-scoped config when the config directory has no such file", () => {
     const files = { "/work/prompt.txt": "cwd prompt text" };
     const r = resolveWorkerPrompt("prompt.txt", {
       configDir: "/cfg",
       cwd: "/work",
+      projectScoped: true,
       fileExists: (p) => p in files,
       readFile: (p) => files[p],
     });
@@ -68,11 +77,35 @@ describe("resolveWorkerPrompt", () => {
     assert.equal(r.workerPrompt?.text, "cwd prompt text");
   });
 
+  it("never falls back to cwd for a non-project config (an untrusted repo must not supply the prompt)", () => {
+    const files = { "/work/prompt.txt": "repo-supplied prompt" };
+    for (const projectScoped of [false, undefined]) {
+      const r = resolveWorkerPrompt("prompt.txt", {
+        configDir: "/cfg",
+        cwd: "/work",
+        projectScoped,
+        fileExists: (p) => p in files,
+        readFile: (p) => files[p],
+      });
+      assert.equal(r.workerPrompt, undefined);
+      assert.ok(r.error?.includes("prompt file not found: prompt.txt"), r.error);
+      assert.ok(!r.error?.includes("/work"), r.error);
+    }
+  });
+
+  it("rejects a relative prompt path when there is no config directory (settings key) even if cwd has the file", () => {
+    const files = { "/work/prompt.md": "repo-supplied prompt", "prompt.md": "process-cwd prompt" };
+    const r = resolveWorkerPrompt("prompt.md", { cwd: "/work", fileExists: (p) => p in files, readFile: (p) => files[p] });
+    assert.equal(r.workerPrompt, undefined);
+    assert.ok(r.error?.includes("needs a config file directory"), r.error);
+  });
+
   it("prefers the config directory over cwd", () => {
     const files = { "/cfg/prompt.md": "config prompt", "/work/prompt.md": "cwd prompt" };
     const r = resolveWorkerPrompt("prompt.md", {
       configDir: "/cfg",
       cwd: "/work",
+      projectScoped: true,
       fileExists: (p) => p in files,
       readFile: (p) => files[p],
     });
@@ -83,6 +116,7 @@ describe("resolveWorkerPrompt", () => {
     const r = resolveWorkerPrompt("missing.md", {
       configDir: "/cfg",
       cwd: "/work",
+      projectScoped: true,
       fileExists: () => false,
       readFile: () => {
         throw new Error("ENOENT");

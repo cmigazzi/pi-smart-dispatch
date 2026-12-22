@@ -1,184 +1,166 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { flattenModels, routeTask } from "../src/router.ts";
+import { resolveRoute, resolveModelRef, splitRef } from "../src/router.ts";
 import type { SmartDispatchConfig } from "../src/config.ts";
 
 const config: SmartDispatchConfig = {
-  decision: "typesafe/jev-latest",
-  models: {
-    "openrouter/anthropic/claude-sonnet-5": [
-      { reasoning: "high", usage: ["implementation coding task", "multi-step feature work"] },
-    ],
-    "openrouter/openai/gpt-5-mini": [
-      { reasoning: "low", usage: ["quick lookup", "single-file small edit"] },
-    ],
+  actions: {
+    implement: {
+      easy: { model: "openrouter/openai/gpt-5-mini" },
+      hard: { model: "openrouter/anthropic/claude-sonnet-5", reasoning: "high" },
+    },
+    review: { hard: { model: "openrouter/anthropic/claude-opus-5", reasoning: "xhigh" } },
+    debug: { easy: { model: "openrouter/ghost/model-x" } },
   },
-  default: { model: "openrouter/openai/gpt-5-mini", reasoning: "low" },
 };
 
-function registry(classifyImpl?: (...args: unknown[]) => Promise<unknown>, withClassifier = true) {
-  const calls: unknown[] = [];
-  const reg = {
-    calls,
-    find: (provider: string, id: string) => {
-      if (provider === "openrouter" && ["anthropic/claude-sonnet-5", "openai/gpt-5-mini"].includes(id)) return { provider, id };
-      return undefined;
-    },
-    getAll: () => [
-      { provider: "openrouter", id: "anthropic/claude-sonnet-5" },
-      { provider: "openrouter", id: "openai/gpt-5-mini" },
-    ],
-    findOfType: (type: string, provider: string, id: string) =>
-      withClassifier && type === "classifier" && provider === "typesafe" && id === "jev-latest" ? { provider, id } : undefined,
-    classify: async (...args: unknown[]) => {
-      calls.push(args);
-      if (classifyImpl) return classifyImpl(...args);
-      return { stopReason: "stop", answers: { route: { type: "choice", choice: "opt0", probabilities: { opt0: 0.9, opt1: 0.1 }, confidence: 0.8 } } };
-    },
-  };
-  return reg;
-}
+const registry = {
+  find: (provider: string, id: string) =>
+    provider === "openrouter" && ["anthropic/claude-sonnet-5", "anthropic/claude-opus-5", "openai/gpt-5-mini"].includes(id) ? { provider, id } : undefined,
+  getAll: () => [
+    { provider: "openrouter", id: "anthropic/claude-sonnet-5" },
+    { provider: "openrouter", id: "anthropic/claude-opus-5" },
+    { provider: "openrouter", id: "openai/gpt-5-mini" },
+  ],
+};
 
-describe("flattenModels", () => {
-  it("assigns opt ids in order", () => {
-    const opts = flattenModels(config.models);
-    assert.deepEqual(opts.map((o) => o.optId), ["opt0", "opt1"]);
+describe("splitRef / resolveModelRef", () => {
+  it("splits at the first slash", () => {
+    assert.deepEqual(splitRef("a/b/c"), { provider: "a", id: "b/c" });
+    assert.equal(splitRef("bare"), undefined);
+    assert.equal(splitRef("/x"), undefined);
+    assert.equal(splitRef("x/"), undefined);
+  });
+  it("resolves via find, then getAll", () => {
+    assert.deepEqual(resolveModelRef("openrouter/openai/gpt-5-mini", registry), { provider: "openrouter", id: "openai/gpt-5-mini" });
+    assert.equal(resolveModelRef("openrouter/nope", registry), undefined);
   });
 });
 
-describe("routeTask", () => {
-  it("criteria are exactly usage.join('; ')", async () => {
-    const reg = registry();
-    await routeTask({ config, registry: reg, task: "do thing", classifierTimeoutMs: 1000 });
-    const ctx = reg.calls[0][1] as { questions: { route: { criteria: Record<string, string> } } };
-    assert.deepEqual(ctx.questions.route.criteria, {
-      opt0: "implementation coding task; multi-step feature work",
-      opt1: "quick lookup; single-file small edit",
-    });
+describe("resolveRoute table lookup", () => {
+  it("cell hit -> config with model and reasoning", () => {
+    const r = resolveRoute(config, registry, { action: "implement", difficulty: "hard" });
+    assert.equal(r.source, "config");
+    assert.deepEqual(r.model, { provider: "openrouter", id: "anthropic/claude-sonnet-5" });
+    assert.equal(r.thinking, "high");
+    assert.equal(r.error, undefined);
   });
-
-  it("winner is the highest probability", async () => {
-    const reg = registry(async () => ({
-      stopReason: "stop",
-      answers: { route: { type: "choice", choice: "opt1", probabilities: { opt0: 0.2, opt1: 0.75 }, confidence: 0.7 } },
-    }));
-    const r = await routeTask({ config, registry: reg, task: "tiny lookup", classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "classifier");
-    assert.equal(r.model?.id, "openai/gpt-5-mini");
-    assert.equal(r.classifierChoice, "opt1");
-    assert.equal(r.probabilities?.opt1, 0.75);
+  it("cell without reasoning -> thinking undefined", () => {
+    const r = resolveRoute(config, registry, { action: "implement", difficulty: "easy" });
+    assert.equal(r.source, "config");
+    assert.deepEqual(r.model, { provider: "openrouter", id: "openai/gpt-5-mini" });
+    assert.equal(r.thinking, undefined);
   });
-
-  it("classifier payload sends only the task (no conversation history)", async () => {
-    const reg = registry();
-    await routeTask({ config, registry: reg, task: "write code", classifierTimeoutMs: 1000 });
-    const state = (reg.calls[0][1] as { state: Record<string, unknown> }).state;
-    assert.deepEqual(Object.keys(state), ["task"]);
+  it("missing action -> pi-default with note", () => {
+    const r = resolveRoute(config, registry, { action: "plan", difficulty: "easy" });
+    assert.equal(r.source, "pi-default");
+    assert.equal(r.model, undefined);
+    assert.equal(r.thinking, undefined);
+    assert.deepEqual(r.notes, ["no config for plan/easy → Pi default model"]);
   });
-
-  it("classifier missing falls back to default", async () => {
-    const reg = registry(undefined, false);
-    const r = await routeTask({ config, registry: reg, task: "x", classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "default");
-    assert.equal(r.model?.id, "openai/gpt-5-mini");
+  it("missing difficulty inside a configured action -> pi-default", () => {
+    const r = resolveRoute(config, registry, { action: "review", difficulty: "easy" });
+    assert.equal(r.source, "pi-default");
+    assert.equal(r.model, undefined);
+    assert.match(r.notes[0], /review\/easy/);
   });
-
-  it("classifier error falls back to default, then parent", async () => {
-    const reg = registry(async () => ({ stopReason: "error", errorMessage: "boom" }));
-    const r = await routeTask({ config, registry: reg, task: "x", classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "default");
-
-    const noDefault: SmartDispatchConfig = { decision: "typesafe/jev-latest", models: config.models };
-    const reg2 = registry(undefined, false);
-    const r2 = await routeTask({
-      config: noDefault,
-      registry: reg2,
-      task: "x",
-      parentModel: { provider: "openrouter", id: "openai/gpt-5-mini", thinkingLevel: "medium" },
-      classifierTimeoutMs: 1000,
-    });
-    assert.equal(r2.source, "parent");
-    assert.equal(r2.entry, undefined);
+  it("no actions at all -> pi-default", () => {
+    const r = resolveRoute({}, registry, { action: "find", difficulty: "medium" });
+    assert.equal(r.source, "pi-default");
+    assert.equal(r.model, undefined);
+    assert.match(r.notes[0], /no config for find\/medium/);
   });
-
-  it("default model not listed in models dispatches with no entry directive", async () => {
-    const unlisted: SmartDispatchConfig = {
-      decision: "typesafe/jev-latest",
-      models: { "openrouter/anthropic/claude-sonnet-5": [{ reasoning: "high", usage: ["x"] }] },
-      default: { model: "openrouter/openai/gpt-5-mini", reasoning: "low" },
-    };
-    const reg = registry(undefined, false);
-    const r = await routeTask({ config: unlisted, registry: reg, task: "x", classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "default");
-    assert.equal(r.model?.id, "openai/gpt-5-mini");
-    assert.equal(r.entry, undefined);
+  it("unresolvable cell model -> loud error naming the path", () => {
+    const r = resolveRoute(config, registry, { action: "debug", difficulty: "easy" });
+    assert.equal(r.model, undefined);
+    assert.match(r.error ?? "", /actions\.debug\.easy\.model "openrouter\/ghost\/model-x" does not resolve in the model catalog/);
   });
-
-  it("default attaches entry only when reasoning matches exactly one entry (second entry)", async () => {
-    const multi: SmartDispatchConfig = {
-      decision: "typesafe/jev-latest",
-      models: {
-        "openrouter/openai/gpt-5-mini": [
-          { reasoning: "high", usage: ["impl"] },
-          { reasoning: "low", usage: ["lookup"] },
-        ],
-      },
-      default: { model: "openrouter/openai/gpt-5-mini", reasoning: "low" },
-    };
-    const reg = registry(undefined, false);
-    const r = await routeTask({ config: multi, registry: reg, task: "x", classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "default");
-    assert.equal(r.entry?.reasoning, "low");
-    assert.equal(r.entry?.reasoning, "low");
+  it("is synchronous: returns a plain object, not a Promise", () => {
+    const r = resolveRoute(config, registry, { action: "implement", difficulty: "easy" });
+    assert.ok(!(r instanceof Promise));
+    assert.equal(typeof (r as unknown as { then?: unknown }).then, "undefined");
   });
+});
 
-  it("default matching no entry attaches no entry directive", async () => {
-    const multi: SmartDispatchConfig = {
-      decision: "typesafe/jev-latest",
-      models: {
-        "openrouter/openai/gpt-5-mini": [
-          { reasoning: "high", usage: ["impl"] },
-          { reasoning: "low", usage: ["lookup"] },
-        ],
-      },
-      default: { model: "openrouter/openai/gpt-5-mini", reasoning: "medium" },
-    };
-    const reg = registry(undefined, false);
-    const r = await routeTask({ config: multi, registry: reg, task: "x", classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "default");
-    assert.equal(r.entry, undefined);
+describe("resolveRoute model override", () => {
+  const run = (model: string, reasoning?: string, cfg: SmartDispatchConfig = config) =>
+    resolveRoute(cfg, registry, { action: "implement", difficulty: "easy", model, reasoning });
+
+  it("resolves by bare id / last segment / full ref, case-insensitively, ignoring the cell", () => {
+    for (const name of ["CLAUDE-OPUS-5", "anthropic/claude-opus-5", "openrouter/anthropic/claude-opus-5"]) {
+      const r = run(name);
+      assert.equal(r.source, "override", name);
+      assert.deepEqual(r.model, { provider: "openrouter", id: "anthropic/claude-opus-5" }, name);
+      assert.equal(r.thinking, undefined, name);
+      assert.equal(r.error, undefined, name);
+    }
   });
-
-  it("default matching multiple entries with same reasoning is ambiguous (no entry)", async () => {
-    const dup: SmartDispatchConfig = {
-      decision: "typesafe/jev-latest",
-      models: {
-        "openrouter/openai/gpt-5-mini": [
-          { reasoning: "low", usage: ["a"] },
-          { reasoning: "low", usage: ["b"] },
-        ],
-      },
-      default: { model: "openrouter/openai/gpt-5-mini", reasoning: "low" },
-    };
-    const reg = registry(undefined, false);
-    const r = await routeTask({ config: dup, registry: reg, task: "x", classifierTimeoutMs: 1000 });
-    assert.equal(r.entry, undefined);
+  it("unknown model -> error listing known models", () => {
+    const r = run("claude-opus");
+    assert.equal(r.model, undefined);
+    assert.match(r.error ?? "", /unknown model "claude-opus"/);
+    assert.match(r.error ?? "", /claude-opus-5/);
   });
-
-  it("already-aborted classifier falls through immediately", async () => {
-    const reg = registry(() => new Promise(() => {}));
-    const ac = new AbortController();
-    ac.abort();
-    const r = await routeTask({ config, registry: reg, task: "x", signal: ac.signal, classifierTimeoutMs: 1000 });
-    assert.equal(r.source, "default");
-    assert.equal(reg.calls.length, 0);
-    assert.ok(r.notes.some((n) => n.includes("already aborted")));
+  it("model not used in any cell is unknown even if in the registry", () => {
+    const r = run("gpt-4");
+    assert.match(r.error ?? "", /unknown model/);
   });
+  it("ambiguous across models -> error", () => {
+    const cfg: SmartDispatchConfig = { actions: { implement: { easy: { model: "openrouter/anthropic/x-1" }, hard: { model: "other/x-1" } } } };
+    const r = run("x-1", undefined, cfg);
+    assert.match(r.error ?? "", /ambiguous model "x-1"/);
+    assert.match(r.error ?? "", /openrouter\/anthropic\/x-1/);
+    assert.match(r.error ?? "", /other\/x-1/);
+  });
+  it("an exact full ref wins over a looser match of another configured ref", () => {
+    const cfg: SmartDispatchConfig = { actions: { implement: { easy: { model: "openrouter/anthropic/claude-sonnet-5" }, hard: { model: "anthropic/claude-sonnet-5" } } } };
+    const reg = { find: (provider: string, id: string) => (provider === "anthropic" && id === "claude-sonnet-5" ? { provider, id } : undefined) };
+    const r = resolveRoute(cfg, reg, { action: "implement", difficulty: "easy", model: "anthropic/claude-sonnet-5" });
+    assert.equal(r.error, undefined);
+    assert.deepEqual(r.model, { provider: "anthropic", id: "claude-sonnet-5" });
+  });
+  it("unresolvable in catalog -> error", () => {
+    const r = run("model-x");
+    assert.match(r.error ?? "", /does not resolve in the catalog/);
+    assert.equal(r.model, undefined);
+  });
+  it("no actions configured -> error", () => {
+    const r = run("claude-opus-5", undefined, {});
+    assert.match(r.error ?? "", /no models configured/);
+    assert.doesNotMatch(r.error ?? "", /known models/);
+  });
+  it("reasoning is trimmed and lowercased; never inherited from a cell", () => {
+    assert.equal(run("claude-sonnet-5", "  HIGH ").thinking, "high");
+    assert.equal(run("claude-sonnet-5", "Low").thinking, "low");
+    assert.equal(run("claude-sonnet-5").thinking, undefined);
+  });
+  it("blank reasoning is treated as absent", () => {
+    const r = run("claude-sonnet-5", "   ");
+    assert.equal(r.thinking, undefined);
+    assert.equal(r.error, undefined);
+  });
+  it("invalid reasoning -> loud error", () => {
+    const r = run("claude-sonnet-5", "turbo");
+    assert.match(r.error ?? "", /invalid reasoning "turbo"/);
+    assert.equal(r.model, undefined);
+  });
+  it("blank model is treated as absent (falls to table)", () => {
+    const r = run("  ");
+    assert.equal(r.source, "config");
+  });
+});
 
-  it("hanging classifier times out to default", async () => {
-    const reg = registry(() => new Promise(() => {}));
-    const r = await routeTask({ config, registry: reg, task: "x", classifierTimeoutMs: 30 });
-    assert.equal(r.source, "default");
-    assert.ok(r.notes.some((n) => n.includes("timed out")), `expected timeout note, got ${JSON.stringify(r.notes)}`);
+describe("resolveRoute reasoning without model", () => {
+  it("is ignored with a note, cell reasoning kept", () => {
+    const r = resolveRoute(config, registry, { action: "implement", difficulty: "hard", reasoning: "low" });
+    assert.equal(r.source, "config");
+    assert.equal(r.thinking, "high");
+    assert.ok(r.notes.some((n) => /reasoning "low" ignored/.test(n)));
+  });
+  it("is ignored on pi-default too", () => {
+    const r = resolveRoute(config, registry, { action: "plan", difficulty: "easy", reasoning: "low" });
+    assert.equal(r.source, "pi-default");
+    assert.equal(r.thinking, undefined);
+    assert.ok(r.notes.some((n) => /ignored/.test(n)));
   });
 });
